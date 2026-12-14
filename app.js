@@ -810,7 +810,7 @@
     eqAll.forEach((e) => { lastEq[e.bot_id] = e; });
 
     let h = '<section class="head"><h1>Paper bots</h1>';
-    h += '<p class="lede">Three bots trade the same markets with paper money, every 5 minutes.</p><ul class="lede">';
+    h += '<p class="lede">Three bots trade the same markets with paper money, checking every minute.</p><ul class="lede">';
     bots.forEach((b) => { h += '<li><b>' + F.esc(b.name) + '</b>: ' + F.esc(b.description) + '</li>'; });
     h += '</ul><p><b>The GEX bot only proves something if it beats the random control.</b> The control trades at the same moments with a coin-flip direction, so any gap between them comes from the gamma levels, not from timing or luck of the market. Buy and hold shows what doing nothing would have earned.</p></section>';
 
@@ -839,7 +839,7 @@
         '<span class="muted"><i class="sw dash"></i>Start ' + F.usd(bots[0] ? bots[0].start_cash : 100000, 0) + '</span></div>';
       h += '<div class="chart" id="eqchart"></div>';
     } else {
-      h += '<div class="empty">No equity snapshots yet — the bot writes one every 5 minutes.</div>';
+      h += '<div class="empty">No equity snapshots yet — the bot writes one every 5 minutes and after each trade.</div>';
     }
 
     h += '<h2>Open positions</h2><p class="note">Marked at the latest collected spot price of each market.</p>' + positionsTable(positions, latest, bots, {});
@@ -986,7 +986,7 @@
     collectorRuns.forEach((r) => { if (r.symbol && !lastRun[r.symbol]) lastRun[r.symbol] = r; });
     const recentFails = recent.filter((r) => !r.ok && r.ts >= hourAgo).length;
 
-    let h = '<section class="head"><h1>Health</h1><p class="lede">The collector runs every 15 minutes (crypto around the clock, US markets 9:30–16:15 New York time). The bot runs every 5 minutes.</p>';
+    let h = '<section class="head"><h1>Health</h1><p class="lede">The collector runs every 15 minutes (crypto around the clock, US markets 9:30–16:15 New York time). The bot runs every minute.</p>';
     if (keyFail || botNoKeys) {
       h += '<div class="banner">US markets are waiting for Alpaca keys. ' +
         (keyFail ? 'A collector run in the last hour failed with “ALPACA_KEY_ID / ALPACA_SECRET_KEY not set”. ' : 'The latest bot run reports no Alpaca keys. ') +
