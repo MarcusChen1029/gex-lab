@@ -183,7 +183,10 @@
   // ---------- charts (lightweight-charts v4) ----------
   let charts = [];
   let observers = [];
+  let lvApi = null; // the market price chart, while one is on screen
+  window.gexlab = { marketChart: () => lvApi }; // read-only handle for automated checks
   function disposeCharts() {
+    if (lvApi) { lvApi.dispose(); lvApi = null; }
     charts.forEach((c) => { try { c.remove(); } catch (e) { /* already gone */ } });
     charts = [];
     observers.forEach((o) => o.disconnect());
@@ -275,12 +278,16 @@
     const o = opts || {};
     const head = ['Time', 'Bot'];
     if (!o.hideSym) head.push('Market');
-    head.push('Side', 'Action', ['Qty', 'num'], ['Price', 'num'], ['Fee', 'num'], ['Realized P&L', 'num'], 'Regime', 'Reason');
+    head.push('Side', 'Action', ['Qty', 'num'], ['Price', 'num']);
+    if (o.tpsl) head.push(['TP', 'num'], ['SL', 'num']);
+    head.push(['Fee', 'num'], ['Realized P&L', 'num'], 'Regime', 'Reason');
     const body = trades.map((t) => {
       let r = '<tr>' + timeCell(t.ts) + td(F.esc(botName(bots, t.bot_id)));
       if (!o.hideSym) r += td('<a href="#m-' + F.esc(t.symbol) + '">' + F.esc(t.symbol) + '</a>');
       r += td(t.side === 'buy' ? 'Buy' : 'Sell') + td(F.esc(t.action));
-      r += td(F.qty(t.qty), 'num') + td(F.usdPrice(t.price), 'num') + td(F.usd(t.fee), 'num');
+      r += td(F.qty(t.qty), 'num') + td(F.usdPrice(t.price), 'num');
+      if (o.tpsl) r += td(F.isNum(t.target) ? F.usdPrice(t.target) : '', 'num') + td(F.isNum(t.stop) ? F.usdPrice(t.stop) : '', 'num');
+      r += td(F.usd(t.fee), 'num');
       r += td(t.realized_pnl == null ? '' : F.signedUsd(t.realized_pnl), 'num' + F.cls(t.realized_pnl));
       r += td(F.esc(F.regimeName(t.regime))) + td(F.esc(t.reason), 'msg');
       return r + '</tr>';
@@ -404,6 +411,9 @@
     tradesPage: 0,
     rec: { sym: '', from: '', to: '', page: 0 },
     csv: null, // { key, url, rows }
+    showControl: false, // market chart: random-control markers
+    showHold: false, // market chart: buy-and-hold markers
+    lvView: null, // market chart zoom, kept across refreshes: { sym, fromEnd, toEnd } in bars from the right edge
   };
 
   // ======================= VIEWS =======================
@@ -476,6 +486,7 @@
       '<li><b>Long gamma (calm)</b>: dealers buy dips and sell rises to stay hedged, which damps moves and favours mean reversion. <b>Short gamma (volatile)</b>: they must buy when price rises and sell when it falls, which amplifies moves and favours trends.</li>' +
       '<li><b>Expected move</b>: one standard deviation for one day, from at-the-money implied volatility. About two days in three should stay inside spot ± this amount.</li>' +
       '<li><b>Net GEX</b>: dollars dealers must trade for each 1% move. The bigger it is, the stronger the effect above.</li>' +
+      '<li><b>Trade boxes</b> on the price chart: each GEX-bot trade runs from entry to exit; green is the room from entry to the take-profit, red the room to the stop-loss, and the dot marks where it closed.</li>' +
       '</ul>' + now + '</aside>';
   }
 
@@ -487,14 +498,15 @@
       return null;
     }
     const since = new Date(Date.now() - 7 * 864e5).toISOString();
-    const [lvArr, profArr, hist, trades, positions, bots, latest] = await Promise.all([
+    const [lvArr, profArr, hist, trades, positions, bots, latest, bars] = await Promise.all([
       rows(db().from('latest_levels').select(LEVEL_COLS).eq('symbol', s.symbol)),
       rows(db().from('latest_profiles').select('symbol,ts,spot,gamma_flip,call_wall,put_wall,profile').eq('symbol', s.symbol)),
       fetchAll(() => db().from('level_snapshots').select('ts,spot,gamma_flip,call_wall,put_wall,regime').eq('symbol', s.symbol).gte('ts', since).order('ts', { ascending: true })),
-      rows(db().from('trades').select('id,bot_id,symbol,ts,side,qty,price,fee,action,reason,realized_pnl,regime').eq('symbol', s.symbol).order('ts', { ascending: false }).limit(500)),
+      rows(db().from('trades').select('id,bot_id,symbol,ts,side,qty,price,fee,action,reason,realized_pnl,regime,target,stop').eq('symbol', s.symbol).order('ts', { ascending: false }).limit(500)),
       rows(db().from('positions').select('bot_id,symbol,qty,avg_price,opened_at,mode,target,stop').eq('symbol', s.symbol)),
       loadBots(),
       loadLatest(),
+      fetchAll(() => db().from('bars').select('ts,o,h,l,c').eq('symbol', s.symbol).gte('ts', since).order('ts', { ascending: true }), 10000),
     ]);
     const lv = lvArr[0];
     const prof = profArr[0];
@@ -533,19 +545,24 @@
       h += '<div class="empty">' + F.esc(lv ? 'No strike profile yet — it is saved about once an hour.' : emptyText(s)) + '</div>';
     }
 
-    h += '<h2>Levels over the last 7 days</h2>';
-    if (hist.length) {
-      h += '<div class="legend"><span><i class="sw line" style="color:var(--ink)"></i>Spot</span><span style="color:var(--accent)"><i class="sw dash"></i>Gamma flip</span>' +
+    h += '<h2>Price, levels and trades, last 7 days</h2>';
+    if (bars.length || hist.length) {
+      h += '<div class="legend">' +
+        (bars.length ? '<span><i class="sw candle"></i>5-minute candles</span>' : '<span><i class="sw line" style="color:var(--ink)"></i>Spot</span>') +
+        '<span style="color:var(--accent)"><i class="sw dash"></i>Gamma flip</span>' +
         '<span style="color:var(--grey)"><i class="sw line"></i>Call wall</span><span style="color:var(--grey)"><i class="sw dot"></i>Put wall</span>' +
-        '<span>Trades: ' + BOT_ORDER.map((id) => '<b style="color:' + botColor(id) + '">▲▼ ' + F.esc(BOT_SHORT[id]) + '</b>').join(' ') + '</span></div>';
+        '<span><i class="sw zone-tp"></i>GEX bot: room to take-profit</span><span><i class="sw zone-sl"></i>room to stop-loss</span></div>';
+      h += '<div class="toggles"><label><input type="checkbox" data-toggle="showControl"' + (state.showControl ? ' checked' : '') + '> Show random control</label>' +
+        '<label><input type="checkbox" data-toggle="showHold"' + (state.showHold ? ' checked' : '') + '> Show buy-and-hold</label></div>';
       h += '<div class="chart tall" id="lvchart"></div>';
-      h += '<p class="note">' + hist.length + ' snapshots since ' + F.esc(F.time(since)) + '. Drag to pan, scroll to zoom.</p>';
+      h += '<p class="note">' + (bars.length ? F.int(bars.length) + ' five-minute candles and ' : 'No candles yet; showing the collected spot price. ') +
+        hist.length + ' level snapshots since ' + F.esc(F.time(since)) + '. Drag to pan, scroll or pinch to zoom.</p>';
     } else {
       h += '<div class="empty">' + F.esc(lv ? 'No snapshots in the last 7 days.' : emptyText(s)) + '</div>';
     }
 
     h += '<h2>Open positions in ' + F.esc(s.symbol) + '</h2>' + positionsTable(positions, latest, bots, { hideSym: true });
-    h += '<h2>Trades in ' + F.esc(s.symbol) + '</h2>' + tradesTable(trades, bots, { hideSym: true });
+    h += '<h2>Trades in ' + F.esc(s.symbol) + '</h2>' + tradesTable(trades, bots, { hideSym: true, tpsl: true });
     if (trades.length === 500) h += '<p class="note">Showing the newest 500 trades.</p>';
     el.innerHTML = h;
 
@@ -555,37 +572,226 @@
         try { mountBars(barsEl, prof); } catch (e) { barsEl.innerHTML = errorBox(e, 'The strike chart'); }
       }
       const chEl = $('#lvchart');
-      if (chEl && hist.length) {
-        try { drawLevelsChart(chEl, hist, trades.filter((t) => t.ts >= since)); } catch (e) { chEl.outerHTML = errorBox(e, 'The levels chart'); }
+      if (chEl && (bars.length || hist.length)) {
+        try { drawMarketChart(chEl, { sym: s.symbol, bars, hist, trades, lv }); } catch (e) { chEl.outerHTML = errorBox(e, 'The price chart'); }
       }
     };
   }
   function fig(label, value, sub) {
     return '<div><dt>' + F.esc(label) + '</dt><dd>' + value + (sub ? '<small>' + F.esc(sub) + '</small>' : '') + '</dd></div>';
   }
-  function drawLevelsChart(el, hist, trades) {
+  // ---------- market chart: candles (or spot), level step lines, GEX-bot position boxes ----------
+  const BAR_SEC = 300;
+  // Snap timestamps onto the bar grid so level lines don't add extra time slots between candles.
+  const onGrid = (points, sec) => (sec ? points.map((p) => Object.assign({}, p, { ts: Math.floor(toSec(p.ts) / sec) * sec * 1000 })) : points);
+  function outcomeText(close) {
+    const r = String(close.reason || '');
+    let what;
+    if (/^time stop/i.test(r)) what = 'Time stop';
+    else if (/^target\b/i.test(r)) what = 'TP hit';
+    else if (/^stop\b/i.test(r)) what = 'SL hit';
+    else if (/regime flipped/i.test(r)) what = 'Regime flipped';
+    else what = r.length > 28 ? r.slice(0, 27) + '…' : r || 'Closed';
+    return what + (F.isNum(close.realized_pnl) ? ' ' + F.signedUsd(close.realized_pnl, 0) : '');
+  }
+  // Pair each GEX-bot open with the next close of the same symbol; unmatched opens are still running.
+  function pairPositions(trades) {
+    const gex = trades.filter((t) => t.bot_id === 'gex').slice().sort((a, b) => F.ms(a.ts) - F.ms(b.ts) || a.id - b.id);
+    const used = new Set();
+    const pairs = [];
+    gex.forEach((t, i) => {
+      if (t.action !== 'open') return;
+      const cl = gex.find((x, j) => j > i && x.action === 'close' && x.symbol === t.symbol && !used.has(x.id)) || null;
+      if (cl) used.add(cl.id);
+      pairs.push({ open: t, close: cl });
+    });
+    return pairs;
+  }
+
+  function drawMarketChart(el, d) {
     const LC = window.LightweightCharts;
     const c = colors();
     const chart = makeChart(el, (p) => F.price(p));
-    const spot = chart.addLineSeries({ color: c.ink, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: 'Spot' });
-    const flip = chart.addLineSeries({ color: c.accent, lineWidth: 2, lineStyle: LC.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: true, title: 'Flip' });
-    const cw = chart.addLineSeries({ color: c.grey, lineWidth: 2, lineType: LC.LineType.WithSteps, priceLineVisible: false, lastValueVisible: false });
-    const pw = chart.addLineSeries({ color: c.grey, lineWidth: 2, lineStyle: LC.LineStyle.Dotted, lineType: LC.LineType.WithSteps, priceLineVisible: false, lastValueVisible: false });
-    const spotData = series(hist, 'spot');
-    spot.setData(spotData);
-    flip.setData(series(hist, 'gamma_flip'));
-    cw.setData(series(hist, 'call_wall'));
-    pw.setData(series(hist, 'put_wall'));
-    const times = spotData.filter((d) => 'value' in d).map((d) => d.time);
-    const markers = trades.map((t) => ({
-      time: nearestTime(times, toSec(t.ts)),
-      position: t.side === 'buy' ? 'belowBar' : 'aboveBar',
-      color: botColor(t.bot_id),
-      shape: t.side === 'buy' ? 'arrowUp' : 'arrowDown',
-      text: (BOT_SHORT[t.bot_id] || t.bot_id) + ' ' + t.side,
-    })).filter((m) => m.time != null).sort((a, b) => a.time - b.time);
-    spot.setMarkers(markers);
-    chart.timeScale().fitContent();
+    const ts = chart.timeScale();
+    const hasBars = d.bars.length > 0;
+    const grid = hasBars ? BAR_SEC : 0;
+
+    let main, mainData;
+    if (hasBars) {
+      main = chart.addCandlestickSeries({
+        upColor: c.bg, downColor: c.ink, borderUpColor: c.ink, borderDownColor: c.ink, wickUpColor: c.ink, wickDownColor: c.ink,
+        priceLineVisible: false, lastValueVisible: true,
+        // Like TradingView: fit the candles in view plus any GEX box (entry, TP, SL) that overlaps the view.
+        autoscaleInfoProvider: (orig) => {
+          const r = orig();
+          const vr = ts.getVisibleRange();
+          if (!r || !r.priceRange || !vr) return r;
+          let lo = r.priceRange.minValue, hi = r.priceRange.maxValue;
+          pairPositions(d.trades).forEach(({ open: o, close: cl }) => {
+            const a = toSec(o.ts), b = cl ? toSec(cl.ts) : Infinity;
+            if (b < vr.from || a > vr.to) return;
+            [o.price, o.target, o.stop].filter(F.isNum).forEach((v) => { lo = Math.min(lo, v); hi = Math.max(hi, v); });
+          });
+          return { priceRange: { minValue: lo, maxValue: hi }, margins: r.margins };
+        },
+      });
+      mainData = [];
+      d.bars.forEach((b) => {
+        const t = toSec(b.ts);
+        if (mainData.length && t <= mainData[mainData.length - 1].time) return;
+        if ([b.o, b.h, b.l, b.c].every(F.isNum)) mainData.push({ time: t, open: b.o, high: b.h, low: b.l, close: b.c });
+      });
+    } else {
+      main = chart.addLineSeries({ color: c.ink, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: 'Spot' });
+      mainData = series(d.hist, 'spot');
+    }
+    // Levels can sit far from price: they show whenever they are in view but never stretch the scale
+    // (their values are in the header). Without candles, keep them in the scale as before.
+    const noScale = hasBars ? () => null : undefined;
+    const flip = chart.addLineSeries({ color: c.accent, lineWidth: 2, lineStyle: LC.LineStyle.Dashed, lineType: LC.LineType.WithSteps, priceLineVisible: false, lastValueVisible: true, title: 'Flip', crosshairMarkerVisible: false, autoscaleInfoProvider: noScale });
+    const cw = chart.addLineSeries({ autoscaleInfoProvider: noScale, color: c.grey, lineWidth: 2, lineType: LC.LineType.WithSteps, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+    const pw = chart.addLineSeries({ autoscaleInfoProvider: noScale, color: c.grey, lineWidth: 2, lineStyle: LC.LineStyle.Dotted, lineType: LC.LineType.WithSteps, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+    const lvl = onGrid(d.hist, grid);
+    const fd = series(lvl, 'gamma_flip'), cd = series(lvl, 'call_wall'), pd = series(lvl, 'put_wall');
+    main.setData(mainData);
+    flip.setData(fd);
+    cw.setData(cd);
+    pw.setData(pd);
+
+    // Every time point on the shared time scale, in order: logical index i <-> times[i].
+    const tset = new Set();
+    [mainData, fd, cd, pd].forEach((a) => a.forEach((p) => tset.add(p.time)));
+    const times = Array.from(tset).sort((a, b) => a - b);
+    const n = times.length;
+    const gaps = times.slice(1).map((t, i) => t - times[i]).sort((a, b) => a - b);
+    const gap = grid || gaps[Math.floor(gaps.length / 2)] || 900;
+    const logicalOf = (t) => {
+      if (!n) return null;
+      if (t <= times[0]) return (t - times[0]) / gap;
+      if (t >= times[n - 1]) return n - 1 + (t - times[n - 1]) / gap;
+      let lo = 0, hi = n - 1;
+      while (hi - lo > 1) { const m = (lo + hi) >> 1; if (times[m] <= t) lo = m; else hi = m; }
+      return lo + (t - times[lo]) / (times[hi] - times[lo]);
+    };
+    // logicalToCoordinate only handles whole indexes (it returns 0 for 2003.5), so interpolate between neighbours.
+    const xOfLogical = (l) => {
+      const a = Math.floor(l);
+      const xa = ts.logicalToCoordinate(a);
+      if (xa == null || l === a) return xa;
+      const xb = ts.logicalToCoordinate(a + 1);
+      return xb == null ? xa : xa + (l - a) * (xb - xa);
+    };
+    const xOf = (t) => { const l = logicalOf(t); return l == null ? null : xOfLogical(l); };
+    const yOf = (p) => (F.isNum(p) ? main.priceToCoordinate(p) : null);
+
+    // Control / hold markers, behind the checkboxes.
+    const mainTimes = mainData.filter((p) => p.value != null || p.close != null).map((p) => p.time);
+    const firstT = mainTimes[0] || 0;
+    const applyMarkers = () => {
+      const ms = d.trades
+        .filter((t) => (t.bot_id === 'control' && state.showControl) || (t.bot_id === 'hold' && state.showHold))
+        .filter((t) => toSec(t.ts) >= firstT - gap)
+        .map((t) => {
+          const hold = t.bot_id === 'hold';
+          return {
+            time: nearestTime(mainTimes, toSec(t.ts)),
+            position: t.side === 'buy' ? 'belowBar' : 'aboveBar',
+            color: hold ? c.ink : c.grey,
+            shape: hold ? 'circle' : t.side === 'buy' ? 'arrowUp' : 'arrowDown',
+            size: hold ? 0.6 : 1,
+            text: hold ? 'Hold buy' : 'Control ' + (t.action === 'open' ? 'entry' : 'exit'),
+          };
+        })
+        .filter((m) => m.time != null)
+        .sort((a, b) => a.time - b.time);
+      main.setMarkers(ms);
+    };
+    applyMarkers();
+
+    // GEX-bot position boxes: an SVG over the chart pane, redrawn from chart coordinates on every change.
+    const pairs = pairPositions(d.trades);
+    const lastClose = hasBars ? mainData[mainData.length - 1].close : d.lv ? d.lv.spot : null;
+    const ov = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    ov.setAttribute('class', 'pos-overlay');
+    ov.setAttribute('aria-hidden', 'true');
+    el.appendChild(ov);
+    let raf = 0;
+    let dead = false;
+    const boxSVG = (p, W, H) => {
+      const o = p.open, cl = p.close;
+      const long = o.side === 'buy';
+      const t1 = toSec(o.ts);
+      const t2 = cl ? toSec(cl.ts) : Math.max(Math.floor(Date.now() / 1000), n ? times[n - 1] : 0);
+      let x1 = xOf(t1), x2 = xOf(t2);
+      const yE = yOf(o.price);
+      if (x1 == null || x2 == null || yE == null) return '';
+      if (x2 - x1 < 3) x2 = x1 + 3;
+      if (x2 < 0 || x1 > W) return '';
+      const yT = yOf(o.target), yS = yOf(o.stop);
+      let s = '<g class="pos" data-open="' + F.esc(o.id) + '">';
+      const zone = (y, cls) => { if (y != null) s += '<rect class="' + cls + '" x="' + x1.toFixed(1) + '" y="' + Math.min(y, yE).toFixed(1) + '" width="' + (x2 - x1).toFixed(1) + '" height="' + Math.max(1, Math.abs(y - yE)).toFixed(1) + '"/>'; };
+      zone(yT, 'z-tp');
+      zone(yS, 'z-sl');
+      s += '<line class="p-entry" x1="' + x1.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y1="' + yE.toFixed(1) + '" y2="' + yE.toFixed(1) + '"/>';
+      let outcome, win;
+      if (cl) {
+        const yX = yOf(cl.price);
+        win = F.isNum(cl.realized_pnl) ? cl.realized_pnl >= 0 : (long ? cl.price >= o.price : cl.price <= o.price);
+        if (yX != null) {
+          s += '<line class="p-path" x1="' + x1.toFixed(1) + '" y1="' + yE.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + yX.toFixed(1) + '"/>';
+          s += '<circle class="p-exit ' + (win ? 'win' : 'loss') + '" cx="' + x2.toFixed(1) + '" cy="' + yX.toFixed(1) + '" r="4.5"/>';
+        }
+        outcome = outcomeText(cl);
+      } else {
+        const pnl = F.isNum(lastClose) && F.isNum(o.qty) ? (lastClose - o.price) * Math.abs(o.qty) * (long ? 1 : -1) : null;
+        win = pnl == null || pnl >= 0;
+        outcome = 'Open' + (pnl == null ? '' : ' ' + F.signedUsd(pnl, 0) + ' unrealized');
+      }
+      const ys = [yE, yT, yS].filter((y) => y != null);
+      const top = Math.min(...ys), bottom = Math.max(...ys);
+      let ly = top - 24;
+      if (ly < 14) ly = Math.min(bottom + 16, H - 22);
+      const l1 = (long ? 'Long ' : 'Short ') + F.price(o.price) + (F.isNum(o.target) ? ' · TP ' + F.price(o.target) : '') + (F.isNum(o.stop) ? ' · SL ' + F.price(o.stop) : '');
+      const estW = Math.max(l1.length, outcome.length) * 7.4; // 13px Archivo, bold first line
+      const lx = Math.max(0, Math.min(Math.max(x1, 0), W - estW - 4)) + 4;
+      s += '<text class="p-label" x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '"><tspan font-weight="700">' + F.esc(l1) + '</tspan>' +
+        '<tspan x="' + lx.toFixed(1) + '" dy="16" class="' + (win ? 'o-win' : 'o-loss') + '">' + F.esc(outcome) + '</tspan></text>';
+      return s + '</g>';
+    };
+    const draw = () => {
+      raf = 0;
+      if (dead) return;
+      let W, H, left;
+      try {
+        W = ts.width();
+        H = el.clientHeight - ts.height();
+        left = chart.priceScale('left').width();
+      } catch (e) { return; }
+      if (!(W > 0 && H > 0)) return;
+      ov.style.left = left + 'px';
+      ov.setAttribute('width', W);
+      ov.setAttribute('height', H);
+      ov.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+      ov.innerHTML = pairs.map((p) => boxSVG(p, W, H)).join('');
+    };
+    const schedule = () => { if (!raf && !dead) raf = requestAnimationFrame(draw); };
+    ts.subscribeVisibleLogicalRangeChange(schedule);
+    ts.subscribeVisibleTimeRangeChange(schedule);
+    ts.subscribeSizeChange(schedule);
+    chart.subscribeCrosshairMove(schedule); // also catches price-axis drags, which fire no range event
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    observers.push(ro);
+
+    // Initial zoom: keep the user's view across auto-refreshes (anchored to the right edge so new bars stay in view).
+    const v = state.lvView;
+    if (v && v.sym === d.sym) ts.setVisibleLogicalRange({ from: n - 1 - v.fromEnd, to: n - 1 - v.toEnd });
+    else if (hasBars && n > 320) { const span = el.clientWidth < 640 ? 110 : 300; ts.setVisibleLogicalRange({ from: n - 1 - span, to: n + 4 }); }
+    else ts.fitContent();
+    ts.subscribeVisibleLogicalRangeChange((r) => { if (r) state.lvView = { sym: d.sym, fromEnd: n - 1 - r.from, toEnd: n - 1 - r.to }; });
+    schedule();
+
+    lvApi = { chart, main, applyMarkers, logicalOf, xOf, yOf, pairs, redraw: draw, dispose: () => { dead = true; if (raf) cancelAnimationFrame(raf); } };
   }
 
   // ---------- 3. Bots ----------
@@ -862,6 +1068,13 @@
     else if (act === 'rec-reset') { state.rec = { sym: '', from: '', to: '', page: 0 }; render(true); }
     else if (act === 'csv') { buildCsv(b); }
   }
+  function onChange(ev) {
+    const t = ev.target;
+    if (!t || !t.matches || !t.matches('input[data-toggle]')) return;
+    const k = t.getAttribute('data-toggle');
+    if (k === 'showControl' || k === 'showHold') state[k] = t.checked;
+    if (lvApi) lvApi.applyMarkers();
+  }
   function onSubmit(ev) {
     if (ev.target.id !== 'recf') return;
     ev.preventDefault();
@@ -890,12 +1103,13 @@
     const main = $('#view');
     main.addEventListener('click', onClick);
     main.addEventListener('submit', onSubmit);
+    main.addEventListener('change', onChange);
     setupTheme();
     window.addEventListener('hashchange', () => render(false));
     render(false);
     setInterval(() => {
       const a = document.activeElement;
-      if (a && a.closest && a.closest('#view') && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return; // don't yank a field mid-edit
+      if (a && a.closest && a.closest('#view') && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox') return; // don't yank a field mid-edit
       render(true);
     }, REFRESH_MS);
   }

@@ -170,6 +170,31 @@ p { margin: 0 0 10px; max-width: 75ch; }
 .sw.dot { height: 0; border-top: 2px dotted currentColor; }
 .sw.ring { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--accent); }
 
+.sw.candle { width: 8px; height: 14px; border: 1.5px solid var(--ink); background: var(--bg); box-shadow: 10px 0 0 -1.5px var(--ink); margin-right: 10px; }
+.sw.zone-tp { background: rgba(8, 153, 129, 0.35); }
+.sw.zone-sl { background: rgba(228, 0, 43, 0.3); }
+.toggles { display: flex; flex-wrap: wrap; gap: 6px 24px; font-size: 15px; margin: 0 0 10px; }
+.toggles label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.toggles input { width: 18px; height: 18px; margin: 0; accent-color: var(--ink); }
+
+/* GEX-bot position boxes, drawn over the price pane */
+.pos-overlay { position: absolute; top: 0; left: 0; pointer-events: none; z-index: 3; overflow: hidden; }
+.pos-overlay .z-tp { fill: rgba(8, 153, 129, 0.2); stroke: rgba(8, 153, 129, 0.75); stroke-width: 1; }
+.pos-overlay .z-sl { fill: rgba(228, 0, 43, 0.16); stroke: rgba(228, 0, 43, 0.65); stroke-width: 1; }
+.pos-overlay .p-entry { stroke: var(--ink); stroke-width: 1.5; }
+.pos-overlay .p-path { stroke: var(--grey); stroke-width: 1.25; stroke-dasharray: 4 3; }
+.pos-overlay .p-exit { stroke: var(--bg); stroke-width: 1.5; }
+.pos-overlay .p-exit.win { fill: #089981; }
+.pos-overlay .p-exit.loss { fill: var(--accent); }
+.pos-overlay .p-label {
+  font-family: var(--display); font-size: 13px; fill: var(--ink);
+  paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round;
+}
+.pos-overlay .o-win { fill: #089981; font-weight: 700; }
+.pos-overlay .o-loss { fill: var(--accent); font-weight: 700; }
+:root[data-theme="dark"] .pos-overlay .z-tp { fill: rgba(8, 153, 129, 0.28); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .pos-overlay .z-tp { fill: rgba(8, 153, 129, 0.28); } }
+
 .chart { width: 100%; height: 380px; position: relative; }
 .chart.tall { height: 420px; }
 @media (max-width: 640px) { .chart, .chart.tall { height: 300px; } }
